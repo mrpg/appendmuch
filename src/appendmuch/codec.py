@@ -4,7 +4,7 @@
 """
 Extensible type codec for append-only log serialization.
 
-Wire format: 1-byte type ID prefix + orjson payload.
+Wire format: 1-byte type ID prefix + JSON payload.
 This format MUST remain backward compatible across versions.
 """
 
@@ -16,14 +16,13 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from orjson import OPT_SORT_KEYS
-from orjson import dumps as orjson_dumps
-from orjson import loads as jl
+import meteorjson
+from meteorjson import loads as jl
 
 
 def jd(data: Any) -> bytes:
     """Encode JSON with a stable representation for equal mappings."""
-    return orjson_dumps(data, option=OPT_SORT_KEYS)
+    return meteorjson.dumps(data, option=meteorjson.OPT_SORT_KEYS)
 
 
 class Codec:

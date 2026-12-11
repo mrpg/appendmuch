@@ -4,8 +4,8 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
-from orjson import dumps as jd
-from orjson import loads as jl
+from meteorjson import dumps as jd
+from meteorjson import loads as jl
 
 from appendmuch.codec import Codec
 

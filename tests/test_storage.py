@@ -1268,8 +1268,8 @@ def test_along_strict_instance_propagates():
 
 def test_codec_through_full_stack():
     """Custom type registration works through the full Storage stack."""
-    from orjson import dumps as jd
-    from orjson import loads as jl
+    from meteorjson import dumps as jd
+    from meteorjson import loads as jl
 
     from appendmuch import Codec
 
