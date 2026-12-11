@@ -15,7 +15,7 @@ pip install appendmuch
 From GitHub:
 
 ```
-pip install "appendmuch @ git+https://github.com/mrpg/appendmuch.git@master"
+pip install "appendmuch @ git+https://github.com/mrpg/appendmuch.git@main"
 ```
 
 ## Quick start
