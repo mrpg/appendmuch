@@ -4,25 +4,98 @@
 """
 Extensible type codec for append-only log serialization.
 
-Wire format: 1-byte type ID prefix + JSON payload.
+Built-in wire format: 1-byte type ID prefix + UTF-8 JSON payload.
+Custom encoders supply their own payload bytes.
 This format MUST remain backward compatible across versions.
 """
 
 import base64
+import json
+import math
 import random
 from collections.abc import Callable
+from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
+from enum import Enum
 from typing import Any
 from uuid import UUID
 
-import meteorjson
-from meteorjson import loads as jl
+
+def json_value(data: Any) -> Any:
+    """Prepare a value for json.dumps, preserving mapping and dataclass field order.
+
+    This applies the same conversions as jd, without sorting keys, encoding
+    bytes or applying the top-level type registrations of a Codec.
+    """
+    return _json_value(data, set())
+
+
+def _json_value(value: Any, active: set[int]) -> Any:
+    if value is None or isinstance(value, (str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite float")
+        return value
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+
+    if id(value) in active:
+        raise ValueError("Circular reference in JSON value")
+    active.add(id(value))
+    try:
+        if isinstance(value, dict):
+            # json.dumps silently coerces numeric, boolean and None keys to strings.
+            result = {}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise TypeError("JSON object keys must be strings")
+                result[key] = _json_value(item, active)
+            return result
+        if isinstance(value, (list, tuple)):
+            return [_json_value(item, active) for item in value]
+        if isinstance(value, Enum):
+            return _json_value(value.value, active)
+        if is_dataclass(value) and not isinstance(value, type):
+            return {
+                field.name: _json_value(getattr(value, field.name), active)
+                for field in fields(value)
+                if not field.name.startswith("_")
+            }
+        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+    finally:
+        active.remove(id(value))
+
+
+def _finite_float(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number):
+        raise json.JSONDecodeError("Non-finite number", token, 0)
+    return number
+
+
+_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+_JSON_DECODER = json.JSONDecoder(parse_constant=_finite_float, parse_float=_finite_float)
 
 
 def jd(data: Any) -> bytes:
-    """Encode JSON with a stable representation for equal mappings."""
-    return meteorjson.dumps(data, option=meteorjson.OPT_SORT_KEYS)
+    """Encode compact, deterministic UTF-8 JSON for built-in and custom encoders."""
+    return _JSON_ENCODER.encode(json_value(data)).encode("utf-8")
+
+
+def jl(data: bytes) -> Any:
+    """Decode UTF-8 JSON, rejecting nonstandard constants and float overflow."""
+    return _JSON_DECODER.decode(data.decode("utf-8"))
+
+
+def _finite_decimal(value: Decimal) -> Decimal:
+    # Decimals are encoded as strings, so allow_nan=False cannot check them.
+    if not value.is_finite():
+        raise ValueError("Non-finite Decimal")
+    return value
 
 
 class Codec:
@@ -108,21 +181,27 @@ class Codec:
 
     def encode_raw(self, data: Any) -> tuple[int, bytes]:
         """Encode a value, returning (type_id, raw_bytes) separately."""
-        # predicate-based entries override everything else
-        # (e.g. list[PlayerIdentifier] vs plain list); empty unless registered
+        type_id, encoder = self._encoder_for(data)
+        raw = encoder(data)
+        if not isinstance(raw, bytes):
+            raise TypeError(f"Encoder for type ID {type_id} must return bytes, got {type(raw).__name__}")
+        return type_id, raw
+
+    def _encoder_for(self, data: Any) -> tuple[int, Callable[[Any], bytes]]:
+        # Predicates can refine a built-in type, e.g. list[PlayerIdentifier].
         for cls, type_id, encoder, predicate in self.predicated_encoders:
             if isinstance(data, cls) and predicate(data):
-                return type_id, encoder(data)
+                return type_id, encoder
 
         # fast path: exact type match (handles most common cases)
         exact = self.exact_encoders.get(type(data))
         if exact is not None:
-            return exact[0], exact[1](data)
+            return exact
 
         # slow path: ordered isinstance chain (subclasses of registered types)
         for cls, type_id, encoder in self.ordered_encoders:
             if isinstance(data, cls):
-                return type_id, encoder(data)
+                return type_id, encoder
 
         raise NotImplementedError(f"{data} has invalid type: {type(data)}")
 
@@ -148,96 +227,37 @@ class Codec:
             encoded_items = sorted(jd(item) for item in items)
             return b"[" + b",".join(encoded_items) + b"]"
 
-        # bool MUST come before int (bool is subclass of int)
-        self.register(bool, 5, lambda d: jd(d), lambda r: jl(r))
+        def encode_binary(data: bytes | bytearray) -> bytes:
+            return jd(base64.b64encode(data).decode("ascii"))
 
-        # numeric types
-        self.register(int, 0, lambda d: jd(d), lambda r: jl(r))
-        self.register(float, 1, lambda d: jd(d), lambda r: jl(r))
+        def decode_binary(raw: bytes) -> bytes:
+            return base64.b64decode(jl(raw), validate=True)
 
-        # string
-        self.register(str, 2, lambda d: jd(d), lambda r: jl(r))
-
-        # tuple
-        self.register(tuple, 3, lambda d: jd(d), lambda r: tuple(jl(r)))
-
-        # bytes
-        self.register(
-            bytes,
-            4,
-            lambda d: jd(base64.b64encode(d).decode("ascii")),
-            lambda r: base64.b64decode(jl(r).encode("ascii")),
-        )
-
-        # complex
-        self.register(
-            complex,
-            6,
-            lambda d: jd([d.real, d.imag]),
-            lambda r: complex(*jl(r)),
-        )
-
-        # None
-        self.register(type(None), 7, lambda d: b"null", lambda r: None)
-
-        # Decimal
+        # Register subclasses before their bases for isinstance dispatch.
+        self.register(bool, 5, jd, jl)
+        self.register(int, 0, jd, jl)
+        self.register(float, 1, jd, jl)
+        self.register(str, 2, jd, jl)
+        self.register(tuple, 3, jd, lambda r: tuple(jl(r)))
+        self.register(bytes, 4, encode_binary, decode_binary)
+        self.register(complex, 6, lambda d: jd([d.real, d.imag]), lambda r: complex(*jl(r)))
+        self.register(type(None), 7, jd, jl)
         self.register(
             Decimal,
             8,
-            lambda d: jd(str(d)),
-            lambda r: Decimal(jl(r)),
+            lambda d: jd(str(_finite_decimal(d))),
+            lambda r: _finite_decimal(Decimal(jl(r))),
         )
+        self.register(frozenset, 9, encode_unordered, lambda r: frozenset(jl(r)))
+        self.register(datetime, 12, jd, lambda r: datetime.fromisoformat(jl(r)))
+        self.register(date, 10, jd, lambda r: date.fromisoformat(jl(r)))
+        self.register(time, 11, jd, lambda r: time.fromisoformat(jl(r)))
+        self.register(UUID, 13, lambda d: encode_binary(d.bytes), lambda r: UUID(bytes=decode_binary(r)))
 
-        # frozenset
-        self.register(
-            frozenset,
-            9,
-            encode_unordered,
-            lambda r: frozenset(jl(r)),
-        )
-
-        # datetime MUST come before date (datetime is subclass of date)
-        self.register(
-            datetime,
-            12,
-            lambda d: jd(d.isoformat()),
-            lambda r: datetime.fromisoformat(jl(r)),
-        )
-
-        # date
-        self.register(
-            date,
-            10,
-            lambda d: jd(d.isoformat()),
-            lambda r: date.fromisoformat(jl(r)),
-        )
-
-        # time
-        self.register(
-            time,
-            11,
-            lambda d: jd(d.isoformat()),
-            lambda r: time.fromisoformat(jl(r)),
-        )
-
-        # UUID
-        self.register(
-            UUID,
-            13,
-            lambda d: jd(base64.b64encode(d.bytes).decode("ascii")),
-            lambda r: UUID(bytes=base64.b64decode(jl(r).encode("ascii"))),
-        )
-
-        # mutable types (id >= 128)
-        self.register(list, 128, lambda d: jd(d), lambda r: jl(r), mutable=True)
-        self.register(dict, 129, lambda d: jd(d), lambda r: jl(r), mutable=True)
-        self.register(
-            bytearray,
-            130,
-            lambda d: jd(base64.b64encode(d).decode("ascii")),
-            lambda r: bytearray(base64.b64decode(jl(r).encode("ascii"))),
-            mutable=True,
-        )
+        # Mutable types (id >= 128)
+        self.register(list, 128, jd, jl, mutable=True)
+        self.register(dict, 129, jd, jl, mutable=True)
+        self.register(bytearray, 130, encode_binary, lambda r: bytearray(decode_binary(r)), mutable=True)
         self.register(set, 131, encode_unordered, lambda r: set(jl(r)), mutable=True)
 
         # random.Random

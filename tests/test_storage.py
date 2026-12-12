@@ -1266,11 +1266,25 @@ def test_along_strict_instance_propagates():
 # --- codec integration -----------------------------------------------------------
 
 
+def test_vigilance_rejects_lossy_writes_before_changing_history():
+    store = make_store()
+    s = store.storage("ns")
+    s.items = [1]
+    before = s.history()
+
+    # JSON would turn the nested tuple into a list.
+    with pytest.raises(ValueError, match="round-trip"):
+        s.items = [(1, 2)]
+    with pytest.raises(ValueError, match="round-trip"):
+        s.new_field = [(1, 2)]
+
+    assert s.history() == before
+    store.load()
+    assert s.history() == before
+
+
 def test_codec_through_full_stack():
     """Custom type registration works through the full Storage stack."""
-    from meteorjson import dumps as jd
-    from meteorjson import loads as jl
-
     from appendmuch import Codec
 
     codec = Codec()
@@ -1285,8 +1299,8 @@ def test_codec_through_full_stack():
     codec.register(
         Tag,
         200,
-        lambda t: jd(t.label),
-        lambda r: Tag(jl(r)),
+        lambda t: t.label.encode("utf-8"),
+        lambda r: Tag(r.decode("utf-8")),
     )
 
     store = Store(Memory(), codec=codec)

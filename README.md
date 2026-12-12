@@ -190,9 +190,33 @@ with player3.group as g:
 
 The following types can be stored out-of-the-box: `bool`, `int`, `float`, `str`, `tuple`, `bytes`, `complex`, `None`, `decimal.Decimal`, `frozenset`, `datetime.datetime`, `datetime.date`, `datetime.time`, `uuid.UUID`, `list`, `dict`, `bytearray`, `set`, `random.Random`.
 
-**Note**: JSON encoding requires string dictionary keys. Values such as `math.inf` and lists of `random.Random` objects may fail to encode or round-trip. With `Codec.vigilant` enabled (the default), encoding raises an exception if the decoded value differs from the original. For types without a meaningful `__eq__`, pass an `eq` function to `Codec.register`.
+The built-in codec uses Python's `json` module. Dictionary keys must be strings at every level. Integers can exceed 64 bits, subject to Python's limit on decimal digit conversion. The codec rejects NaN and infinities even when round-trip checking is disabled.
 
-Support for other types can be registered using a custom codec. [Example.](https://github.com/mrpg/uproot/blob/main/src/uproot/stable.py) It would also be possible to write a codec that uses `pickle`, or similar, to handle more types.
+Only the outermost value gets a type ID. Inside a container, tuples become arrays, UUIDs and dates or times become strings, enums use their values, and dataclasses become objects containing their public fields. With `Codec.vigilant` enabled (the default), encoding fails if the decoded value differs from the original.
+
+Custom encoders return bytes. The `jd` and `jl` helpers in `appendmuch.codec` write and read compact UTF-8 JSON. For example, a predicate can give a nonempty list of players its own decoder while leaving other lists alone.
+
+```python
+from dataclasses import dataclass
+
+from appendmuch import Codec, Memory, Store
+from appendmuch.codec import jd, jl
+
+@dataclass(frozen=True)
+class Player:
+    name: str
+
+codec = Codec()
+codec.register(
+    list, 200, jd,
+    lambda raw: [Player(**item) for item in jl(raw)],
+    mutable=True,
+    predicate=lambda items: bool(items) and all(isinstance(x, Player) for x in items),
+)
+store = Store(Memory(), codec=codec)
+```
+
+For types without a meaningful `__eq__`, pass an `eq` function to `Codec.register`. If your application reconstructs selected values itself, set `codec.vigilant_skip` to a predicate that identifies them. This skips the round-trip check for those values. JSON encoding rules still apply.
 
 ## Storage backends
 

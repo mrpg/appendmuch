@@ -268,9 +268,11 @@ class Store:
     ) -> None:
         ensure(key.isidentifier(), ValueError, "Key must be a valid identifier")
 
+        # A failed round-trip check must not reserve the field name in the cache.
+        encoded = self.codec.encode(value)
         hist = self.field_history(namespace, key, create=True)
         now = time()
-        seq = self.driver.append(dbns, key, self.codec.encode(value), ctx, now)
+        seq = self.driver.append(dbns, key, encoded, ctx, now)
 
         new_value = Value(
             now,

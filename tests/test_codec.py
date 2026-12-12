@@ -1,13 +1,14 @@
+import json
 import random
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
 from uuid import UUID
 
 import pytest
-from meteorjson import dumps as jd
-from meteorjson import loads as jl
 
-from appendmuch.codec import Codec
+from appendmuch.codec import Codec, jd, jl, json_value
 
 
 @pytest.fixture
@@ -19,6 +20,8 @@ ROUNDTRIP_VALUES = [
     42,
     -1,
     0,
+    2**128 + 1,
+    -(2**128) - 1,
     3.14,
     0.0,
     -1.5,
@@ -50,6 +53,7 @@ ROUNDTRIP_VALUES = [
     [1, 2, 3],
     [],
     {"a": 1, "b": 2},
+    {"large": [2**128 + 1, -(2**128) - 1]},
     bytearray(b"hello"),
     {1, 2, 3},
 ]
@@ -143,6 +147,118 @@ def test_encode_raw(codec):
     type_id, raw = codec.encode_raw(42)
     assert type_id == 0
     assert codec.decode(bytes([type_id]) + raw) == 42
+
+
+def test_compact_utf8_json(codec):
+    value = {"雪": ["é", True, None, "\n"], "a": {"z": 1, "b": -0.0}}
+    expected = '{"a":{"b":-0.0,"z":1},"雪":["é",true,null,"\\n"]}'.encode()
+    assert codec.encode_raw(value) == (129, expected)
+    assert codec.decode(b"\x81" + expected) == value
+
+
+def test_invalid_utf8_is_rejected(codec):
+    with pytest.raises(UnicodeEncodeError):
+        codec.encode(["\ud800"])
+    with pytest.raises(UnicodeDecodeError):
+        codec.decode(b'\x02"\xff"')
+
+
+def test_invalid_base64_is_rejected(codec):
+    with pytest.raises(ValueError):
+        codec.decode(b'\x04"!!!!"')
+
+
+def test_shared_containers_are_allowed_but_cycles_are_not(codec):
+    shared = {"items": []}
+    assert codec.decode(codec.encode([shared, shared])) == [shared, shared]
+    shared["items"].append(shared)
+    with pytest.raises(ValueError, match="Circular"):
+        codec.encode(shared)
+
+
+def test_custom_encoders_must_return_bytes(codec):
+    codec.register(list, 200, json.dumps, json.loads, predicate=bool)
+    with pytest.raises(TypeError, match="must return bytes"):
+        codec.encode_raw([1])
+
+
+@pytest.mark.parametrize("key", [1, False, None, 1.5, (1, 2)])
+def test_non_string_keys_are_never_coerced(codec, key):
+    codec.vigilant = False
+    with pytest.raises(TypeError, match="key"):
+        codec.encode([{"nested": ({key: "value"},)}])
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_numbers_are_never_stored(codec, number):
+    codec.vigilant_skip = lambda _: True
+    for value in (number, {"x": [number]}, {number}, complex(1, number), Decimal(str(number))):
+        with pytest.raises(ValueError):
+            codec.encode(value)
+
+
+@pytest.mark.parametrize("token", [b"NaN", b"Infinity", b"-Infinity", b"1e999", b"-1e999"])
+def test_non_finite_json_is_rejected_on_read(codec, token):
+    with pytest.raises(ValueError):
+        codec.decode(b"\x80[" + token + b"]")
+
+
+def test_non_finite_decimal_is_rejected_on_read(codec):
+    with pytest.raises(ValueError):
+        codec.decode(b'\x08"NaN"')
+
+
+@dataclass(frozen=True, slots=True)
+class Player:
+    session: str
+    name: str
+    _private: str = "omitted"
+
+
+def test_json_value_preserves_presentation_order():
+    data = {"player": Player("s", "Zoë"), "id": UUID(int=1)}
+    ready = json_value(data)
+    assert list(ready) == ["player", "id"]
+    assert list(ready["player"]) == ["session", "name"]
+    assert ready == jl(jd(data))
+    assert list(jl(jd(data))) == ["id", "player"]
+    with pytest.raises(ValueError):
+        json_value({"score": float("nan")})
+
+
+def test_custom_list_of_dataclasses(codec):
+    codec.register(
+        list,
+        132,
+        jd,
+        lambda r: [Player(**item) for item in jl(r)],
+        mutable=True,
+        predicate=lambda items: bool(items) and all(isinstance(item, Player) for item in items),
+    )
+    players = [Player("s", "Zoë"), Player("s", "Bob")]
+    encoded = codec.encode(players)
+    assert encoded[0] == 132
+    assert b"_private" not in encoded
+    assert codec.decode(encoded) == players
+    assert codec.encode([])[0] == 128
+
+
+def test_model_entry_with_selective_vigilance(codec):
+    class Level(Enum):
+        HIGH = "high"
+
+    player = Player("s", "Alice")
+    entry_id = UUID(int=42)
+    entry = [entry_id, {"player": player, "level": Level.HIGH, "when": datetime(2026, 1, 2, tzinfo=UTC)}]
+    codec.vigilant_skip = lambda v: isinstance(v, list) and len(v) == 2 and isinstance(v[0], UUID)
+    assert codec.decode(codec.encode(entry)) == [
+        str(entry_id),
+        {"player": {"session": "s", "name": "Alice"}, "level": "high", "when": "2026-01-02T00:00:00+00:00"},
+    ]
+    with pytest.raises(ValueError, match="round-trip"):
+        codec.encode([player])
+    with pytest.raises(TypeError):
+        codec.encode([entry_id, {"unsupported": object()}])
 
 
 @pytest.mark.parametrize("base", [set, frozenset])
