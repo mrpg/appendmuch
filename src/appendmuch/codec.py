@@ -11,7 +11,6 @@ This format MUST remain backward compatible across versions.
 
 import base64
 import json
-import math
 import random
 from collections.abc import Callable
 from dataclasses import fields, is_dataclass
@@ -32,11 +31,7 @@ def json_value(data: Any) -> Any:
 
 
 def _json_value(value: Any, active: set[int]) -> Any:
-    if value is None or isinstance(value, (str, int)):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("Non-finite float")
+    if value is None or isinstance(value, (str, int, float)):
         return value
     if isinstance(value, (date, time)):
         return value.isoformat()
@@ -70,15 +65,7 @@ def _json_value(value: Any, active: set[int]) -> Any:
         active.remove(id(value))
 
 
-def _finite_float(token: str) -> float:
-    number = float(token)
-    if not math.isfinite(number):
-        raise json.JSONDecodeError("Non-finite number", token, 0)
-    return number
-
-
-_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
-_JSON_DECODER = json.JSONDecoder(parse_constant=_finite_float, parse_float=_finite_float)
+_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def jd(data: Any) -> bytes:
@@ -87,15 +74,8 @@ def jd(data: Any) -> bytes:
 
 
 def jl(data: bytes) -> Any:
-    """Decode UTF-8 JSON, rejecting nonstandard constants and float overflow."""
-    return _JSON_DECODER.decode(data.decode("utf-8"))
-
-
-def _finite_decimal(value: Decimal) -> Decimal:
-    # Decimals are encoded as strings, so allow_nan=False cannot check them.
-    if not value.is_finite():
-        raise ValueError("Non-finite Decimal")
-    return value
+    """Decode UTF-8 JSON as written by jd."""
+    return json.loads(data.decode("utf-8"))
 
 
 class Codec:
@@ -242,12 +222,7 @@ class Codec:
         self.register(bytes, 4, encode_binary, decode_binary)
         self.register(complex, 6, lambda d: jd([d.real, d.imag]), lambda r: complex(*jl(r)))
         self.register(type(None), 7, jd, jl)
-        self.register(
-            Decimal,
-            8,
-            lambda d: jd(str(_finite_decimal(d))),
-            lambda r: _finite_decimal(Decimal(jl(r))),
-        )
+        self.register(Decimal, 8, lambda d: jd(str(d)), lambda r: Decimal(jl(r)))
         self.register(frozenset, 9, encode_unordered, lambda r: frozenset(jl(r)))
         self.register(datetime, 12, jd, lambda r: datetime.fromisoformat(jl(r)))
         self.register(date, 10, jd, lambda r: date.fromisoformat(jl(r)))

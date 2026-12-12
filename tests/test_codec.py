@@ -1,4 +1,5 @@
 import json
+import math
 import random
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone
@@ -36,6 +37,8 @@ ROUNDTRIP_VALUES = [
     b"",
     complex(1, 2),
     Decimal("3.14159"),
+    Decimal("Infinity"),
+    Decimal("-Infinity"),
     frozenset([1, 2, 3]),
     date(2013, 9, 17),
     date(1, 1, 1),
@@ -189,23 +192,33 @@ def test_non_string_keys_are_never_coerced(codec, key):
         codec.encode([{"nested": ({key: "value"},)}])
 
 
-@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
-def test_non_finite_numbers_are_never_stored(codec, number):
-    codec.vigilant_skip = lambda _: True
-    for value in (number, {"x": [number]}, {number}, complex(1, number), Decimal(str(number))):
-        with pytest.raises(ValueError):
-            codec.encode(value)
+@pytest.mark.parametrize("number", [float("inf"), float("-inf")])
+def test_infinite_floats_round_trip(codec, number):
+    for value in (number, {"x": [number]}, {number}, complex(1, number)):
+        assert codec.decode(codec.encode(value)) == value
 
 
-@pytest.mark.parametrize("token", [b"NaN", b"Infinity", b"-Infinity", b"1e999", b"-1e999"])
-def test_non_finite_json_is_rejected_on_read(codec, token):
-    with pytest.raises(ValueError):
-        codec.decode(b"\x80[" + token + b"]")
+def test_nan_is_stored_as_python_json_writes_it(codec):
+    codec.vigilant = False
+    nan = float("nan")
+    assert codec.encode(nan) == b"\x01NaN"
+    assert math.isnan(codec.decode(codec.encode(nan)))
+    decoded = codec.decode(codec.encode({"x": [nan]}))
+    assert math.isnan(decoded["x"][0])
+    assert math.isnan(codec.decode(codec.encode(complex(1, nan))).imag)
 
 
-def test_non_finite_decimal_is_rejected_on_read(codec):
-    with pytest.raises(ValueError):
-        codec.decode(b'\x08"NaN"')
+@pytest.mark.parametrize(("token", "number"), [(b"1e999", float("inf")), (b"-1e999", float("-inf"))])
+def test_float_overflow_reads_as_python_parses_it(codec, token, number):
+    assert codec.decode(b"\x01" + token) == number
+
+
+def test_decimal_is_stored_as_its_string(codec):
+    codec.vigilant = False
+    for text in ("NaN", "-sNaN", "Infinity", "-0.00"):
+        encoded = codec.encode(Decimal(text))
+        assert encoded == b"\x08" + json.dumps(text).encode()
+        assert str(codec.decode(encoded)) == text
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,8 +235,6 @@ def test_json_value_preserves_presentation_order():
     assert list(ready["player"]) == ["session", "name"]
     assert ready == jl(jd(data))
     assert list(jl(jd(data))) == ["id", "player"]
-    with pytest.raises(ValueError):
-        json_value({"score": float("nan")})
 
 
 def test_custom_list_of_dataclasses(codec):
